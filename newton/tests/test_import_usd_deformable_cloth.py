@@ -36,6 +36,55 @@ from newton.usd import SchemaResolverPhysx
 class TestUSDDeformableCloth(unittest.TestCase):
     """Surface-deformable (cloth) parsing into particles, triangle elements, and bending edges."""
 
+    def test_vbd_membrane_plasticity_mesh_attributes(self):
+        """Apply mesh-authored VBD membrane settings to each generated triangle."""
+        from pxr import Sdf
+
+        stage = _deformable_stage()
+        mesh = _add_cloth_mesh(stage, "/World/Cloth")
+        prim = mesh.GetPrim()
+        _author_deformable_element_array(prim, "thicknesses", [0.001], "constant")
+        prim.CreateAttribute("newton:vbd:membraneYieldStrain", Sdf.ValueTypeNames.Float, custom=True).Set(0.02)
+        prim.CreateAttribute("newton:vbd:membranePlasticStretchBounds", Sdf.ValueTypeNames.Float2, custom=True).Set(
+            (0.8, 1.1)
+        )
+        imported = newton.ModelBuilder()
+        newton.solvers.SolverVBD.register_custom_attributes(imported)
+        imported.add_usd(stage)
+
+        authored = newton.ModelBuilder()
+        newton.solvers.SolverVBD.register_custom_attributes(authored)
+        for pos in imported.particle_q:
+            authored.add_particle(pos, (0.0, 0.0, 0.0), mass=0.0)
+        for face, material in zip(imported.tri_indices, imported.tri_materials, strict=True):
+            authored.add_triangle(
+                *face,
+                tri_ke=material[0],
+                tri_ka=material[1],
+                tri_kd=0.0,
+                custom_attributes={
+                    "vbd:tri_membrane_yield_strain": 0.02,
+                    "vbd:tri_membrane_plastic_stretch_bounds": wp.vec2(0.8, 1.1),
+                },
+            )
+        imported.particle_mass[:] = [0.0] * imported.particle_count
+        histories = []
+        for builder in (imported, authored):
+            builder.color()
+            model = builder.finalize(device="cpu")
+            np.testing.assert_allclose(model.vbd.tri_membrane_yield_strain.numpy(), 0.02)
+            np.testing.assert_allclose(model.vbd.tri_membrane_plastic_stretch_bounds.numpy(), [(0.8, 1.1)] * 2)
+            solver = newton.solvers.SolverVBD(model, iterations=2)
+            state, other = model.state(), model.state()
+            positions = state.particle_q.numpy()
+            positions[:, 0] *= 1.2
+            state.particle_q.assign(positions)
+            solver.step(state, other, None, None, 0.1)
+            histories.append(other.vbd.tri_membrane_plastic_metric.numpy())
+
+        np.testing.assert_allclose(histories[0], histories[1], atol=2.0e-6)
+        self.assertGreater(float(np.linalg.norm(histories[0] - (1.0, 0.0, 1.0))), 0.1)
+
     def test_cloth_quad_mesh_is_triangulated(self):
         """Verify that import fan-triangulates quad faces to support n-gons."""
         from pxr import UsdGeom

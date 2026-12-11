@@ -324,6 +324,44 @@ The kernels named on this page live in ``newton/_src/solvers/vbd/``
 (``solver_vbd.py``, ``particle_vbd_kernels.py``, ``rigid_vbd_kernels.py``);
 they are internal and can change without notice.
 
+.. _vbd-membrane-plasticity:
+
+Membrane plasticity
+~~~~~~~~~~~~~~~~~~~
+
+.. experimental::
+   The membrane plasticity attributes and constitutive model may change.
+
+VBD can retain in-plane deformation by evolving a triangle's plastic reference
+metric. Call :meth:`~newton.solvers.SolverVBD.register_custom_attributes` before
+building the model. Pass ``vbd:tri_membrane_yield_strain`` in the triangle's
+``custom_attributes`` to enable plasticity on that triangle. The dimensionless
+threshold is the Euclidean norm of the two principal elastic log strains at
+yield. The default of positive infinity keeps the triangle elastic.
+``vbd:tri_membrane_plastic_stretch_bounds`` optionally limits the cumulative
+principal plastic stretches. The dimensionless pair must contain unit stretch
+and defaults to ``(0, +inf)``. Rebuild the solver after changing these settings.
+
+For USD-imported cloth, author a ``float newton:vbd:membraneYieldStrain`` and an
+optional ``float2 newton:vbd:membranePlasticStretchBounds`` on the simulation
+mesh prim. Each mesh attribute applies uniformly to the triangles generated
+from that mesh. Register the attributes before calling ``add_usd``.
+
+VBD freezes the effective reference at the start of each substep. After the
+position solve it projects the trial principal log strains onto the yield
+surface, limits the cumulative stretches when requested, and accepts only
+finite updates that preserve or reduce the stored membrane energy within
+numeric tolerance. Forces use the accepted history starting at the next
+substep, with the original triangle area as the integration weight. A bound can
+leave elastic strain outside the yield surface. Singular triangles retain the
+previous history. The update does not support differentiation.
+
+``state.vbd.tri_membrane_plastic_metric`` stores the symmetric metric as
+``(Cxx, Cxy, Cyy)`` per triangle in its initial material basis. Position resets
+restore identity for selected worlds. Velocity-only resets preserve the metric.
+For coupled solvers, a triangle belongs to the entry that owns all three of its
+particles. Triangles with no owning entry retain their parent state history.
+
 .. _vbd-step-objective:
 
 Step objective

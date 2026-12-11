@@ -454,6 +454,7 @@ _RESET_RECONCILABLE_FREQUENCIES = frozenset(
     {
         Model.AttributeFrequency.BODY,
         Model.AttributeFrequency.PARTICLE,
+        Model.AttributeFrequency.TRIANGLE,
         Model.AttributeFrequency.JOINT,
         Model.AttributeFrequency.SHAPE,
         Model.AttributeFrequency.JOINT_COORD,
@@ -599,6 +600,11 @@ class SolverCoupled(SolverBase, CouplingInterface):
         self._attribute_projections = self._build_attribute_projections()
         self._joint_constraint_starts = self._build_joint_constraint_starts()
         self._reset_state_attributes = self._build_reset_state_attributes()
+        self._triangle_state_attributes = tuple(
+            name
+            for name, (frequency, _) in self._reset_state_attributes.items()
+            if frequency == model.AttributeFrequency.TRIANGLE
+        )
         self._reset_input_attributes = self._build_reset_input_attributes()
         self._reset_row_world = self._build_reset_row_world_maps()
         self._full_reset_world_mask = wp.ones(model.world_count + 1, dtype=wp.bool, device=model.device)
@@ -698,6 +704,7 @@ class SolverCoupled(SolverBase, CouplingInterface):
             name: frequency for name, (frequency, flag) in self._reset_state_attributes.items() if flag is not None
         }
         attributes.update(_RESET_FORCE_INPUT_FREQUENCIES)
+        attributes.update(dict.fromkeys(self._triangle_state_attributes, Model.AttributeFrequency.TRIANGLE))
         return attributes
 
     @staticmethod
@@ -731,6 +738,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
         result = {}
         for item_frequency in required:
             count = int(model._attribute_frequency_count(item_frequency))
+            if item_frequency == frequency.TRIANGLE:
+                worlds = model.particle_world.numpy()[model.tri_indices.numpy()[:, 0]] if count else []
+                result[item_frequency] = wp.array(worlds, dtype=wp.int32, device=model.device)
+                continue
             row_world = direct.get(item_frequency)
             if isinstance(row_world, wp.array):
                 result[item_frequency] = row_world
@@ -895,6 +906,10 @@ class SolverCoupled(SolverBase, CouplingInterface):
                         local_id = projection.global_to_local[global_id]
                         if local_id >= 0:
                             owned_pairs.append((local_id, global_id))
+                if frequency == model.AttributeFrequency.TRIANGLE and view.tri_count:
+                    owned = np.zeros(view.tri_count, dtype=bool)
+                    owned[[local_id for local_id, _ in owned_pairs]] = True
+                    object.__setattr__(view, "_triangle_state_owned", wp.array(owned, dtype=wp.bool, device=device))
                 if not owned_pairs:
                     continue
                 attribute_owned_rows[frequency] = (
@@ -1000,6 +1015,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
             return [int(index) for index in cfg.bodies]
         if frequency == model_frequency.PARTICLE:
             return [int(index) for index in cfg.particles]
+        if frequency == model_frequency.TRIANGLE:
+            if len(cfg.particles) == 0 or self.model.tri_count == 0:
+                return []
+            owned = np.zeros(self.model.particle_count, dtype=bool)
+            owned[list(cfg.particles)] = True
+            return np.flatnonzero(owned[self.model.tri_indices.numpy()].all(axis=1)).tolist()
         if frequency == model_frequency.JOINT:
             return [int(index) for index in cfg.joints]
         if frequency == model_frequency.SHAPE:
@@ -3028,6 +3049,12 @@ class SolverCoupled(SolverBase, CouplingInterface):
             self._active_observables = None
         # External force inputs are never written to the output state.
         _copy_state(state_in, state_out, copy_forces=False)
+        if state_in is not state_out:
+            for name in self._triangle_state_attributes:
+                src = _nested_attribute_value(state_in, name)
+                dst = _nested_attribute_value(state_out, name)
+                if isinstance(src, wp.array) and isinstance(dst, wp.array):
+                    wp.copy(dst, src)
         self._reconcile_state(state_out)
         if observables is not None:
             self._reconcile_observables(observables)
@@ -3260,6 +3287,19 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for entry in self._entries.values():
             flags = self._input_state_copy_flags(state_in, entry.state_0)
             flags |= _copy_state_to_entry(state_in, entry.state_0, entry)
+            for name in self._triangle_state_attributes:
+                src = _nested_attribute_value(state_in, name)
+                dst = _nested_attribute_value(entry.state_0, name)
+                if isinstance(src, wp.array) and isinstance(dst, wp.array):
+                    self._launch_reset_view_kernel(
+                        _copy_reset_view_rows_kernel,
+                        entry,
+                        Model.AttributeFrequency.TRIANGLE,
+                        self._full_reset_world_mask,
+                        True,
+                        src,
+                        dst,
+                    )
             self._notify_input_state_update(entry, flags, dt=dt, iteration_restart=iteration_restart)
 
     def _reconcile_state(self, state_out: State) -> None:
@@ -3267,6 +3307,13 @@ class SolverCoupled(SolverBase, CouplingInterface):
         for entry in self._entries.values():
             if entry.state_1 is None:
                 continue
+            for name in self._triangle_state_attributes:
+                src = _nested_attribute_value(entry.state_1, name)
+                dst = _nested_attribute_value(state_out, name)
+                if isinstance(src, wp.array) and isinstance(dst, wp.array):
+                    self._launch_reset_owned_scatter(
+                        entry, Model.AttributeFrequency.TRIANGLE, self._full_reset_world_mask, src, dst
+                    )
             if entry.body_indices.shape[0] > 0 and entry.state_1.body_q is not None and state_out.body_q is not None:
                 wp.launch(
                     _scatter_body_state_mapped,

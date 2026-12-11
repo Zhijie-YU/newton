@@ -44,7 +44,7 @@ from ..solver import SolverBase
 from ..tendon_state import TendonStateMixin
 from ..xpbd import kernels as xpbd_kernels
 from ..xpbd.kernels import apply_joint_forces
-from . import particle_vbd_kernels, rigid_vbd_kernels, vbd_coupling_kernels
+from . import membrane_plasticity, particle_vbd_kernels, rigid_vbd_kernels, vbd_coupling_kernels
 from .joint_mimic_kernels import (
     JointMimicData,
     accumulate_joint_mimics,
@@ -1042,6 +1042,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._recovery_step_start_q = wp.empty_like(model.body_q)
             self._recovery_body = wp.zeros(model.body_count, dtype=int, device=model.device)
 
+        self._init_membrane_plasticity()
         # Initialize particle system
         self._init_particle_system(
             model,
@@ -2431,6 +2432,16 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             defaults: explicit constructor argument > ``model.vbd.*`` > built-in default. Scene-authored
             stiffness and damping must be finite and non-negative.
           - ``vbd:dahl_eps_max`` and ``vbd:dahl_tau`` for optional rod angular Dahl friction
+          - ``vbd:tri_membrane_yield_strain`` for the dimensionless Euclidean log-strain yield threshold
+            per triangle (``+inf`` disables plasticity, the default).
+          - ``vbd:tri_membrane_plastic_stretch_bounds`` for optional cumulative principal stretch bounds
+            per triangle (dimensionless, default ``(0, +inf)``). Bounds must contain unit stretch.
+          - ``vbd:tri_membrane_plastic_metric`` on State, storing ``(Cxx, Cxy, Cyy)`` in the initial
+            material frame. Initialized to identity and updated only after the vertex solve.
+
+        .. experimental::
+            Membrane plasticity attributes may change. Rebuild the solver after changing the yield
+            thresholds or bounds. The history update does not support differentiation.
 
         Attributes are declared in the ``vbd`` namespace so they can be authored
         in scenes. The Dahl attributes are authored in USD as
@@ -2490,6 +2501,83 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 namespace="vbd",
             )
         )
+
+        for name, dtype, default, usd_name in (
+            ("tri_membrane_yield_strain", wp.float32, np.inf, "newton:vbd:membraneYieldStrain"),
+            (
+                "tri_membrane_plastic_stretch_bounds",
+                wp.vec2,
+                wp.vec2(0.0, np.inf),
+                "newton:vbd:membranePlasticStretchBounds",
+            ),
+        ):
+            builder.add_custom_attribute(
+                ModelBuilder.CustomAttribute(
+                    name=name,
+                    namespace="vbd",
+                    frequency=Model.AttributeFrequency.TRIANGLE,
+                    dtype=dtype,
+                    default=default,
+                    usd_attribute_name=usd_name,
+                )
+            )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="tri_membrane_plastic_metric",
+                namespace="vbd",
+                frequency=Model.AttributeFrequency.TRIANGLE,
+                assignment=Model.AttributeAssignment.STATE,
+                dtype=wp.vec3,
+                default=membrane_plasticity.METRIC_IDENTITY,
+            )
+        )
+
+    def _init_membrane_plasticity(self) -> None:
+        self._effective_tri_poses = None
+        model = self.model
+        attrs = getattr(model, "vbd", None)
+        thresholds = getattr(attrs, "tri_membrane_yield_strain", None)
+        if model.tri_count == 0 or thresholds is None:
+            return
+
+        values = thresholds.numpy()
+        if not np.all(values >= 0.0):
+            raise ValueError("VBD membrane yield strains must be nonnegative or +inf.")
+        bounds = attrs.tri_membrane_plastic_stretch_bounds
+        lower, upper = bounds.numpy().T
+        if not np.all((lower >= 0.0) & (lower <= 1.0) & (upper >= 1.0)):
+            raise ValueError("VBD membrane plastic stretch bounds must be nonnegative and contain unit stretch.")
+        active = np.isfinite(values)
+        if not np.any(active):
+            return
+        material = model.tri_materials.numpy()[active, :2]
+        bulk = material[:, 0] + material[:, 1]
+        if not np.all(np.isfinite(material) & (material >= 0.0)) or not np.all(np.isfinite(bulk) & (bulk > 0.0)):
+            raise ValueError(
+                "VBD membrane plasticity requires finite, nonnegative stiffnesses and positive bulk stiffness."
+            )
+        if model.requires_grad:
+            raise ValueError("VBD membrane plasticity does not support differentiation.")
+
+        self._membrane_thresholds = wp.clone(thresholds)
+        self._membrane_bounds = wp.clone(bounds)
+        self._membrane_owned = getattr(model, "_triangle_state_owned", None)
+        self._effective_tri_poses = wp.empty_like(model.tri_poses)
+        self._membrane_plasticity_status = wp.empty(model.tri_count, dtype=int, device=self.device)
+
+    @property
+    def _particle_tri_poses(self) -> wp.array:
+        return self.model.tri_poses if self._effective_tri_poses is None else self._effective_tri_poses
+
+    def _membrane_metric(self, state: State) -> wp.array:
+        metric = getattr(getattr(state, "vbd", None), "tri_membrane_plastic_metric", None)
+        if metric is None or metric.shape != (self.model.tri_count,) or metric.dtype != wp.vec3:
+            raise ValueError("VBD membrane plasticity requires State history from the solver model.")
+        if metric.device != self.device:
+            raise ValueError("VBD membrane plastic history must be on the solver device.")
+        if metric.requires_grad or (state.particle_q is not None and state.particle_q.requires_grad):
+            raise ValueError("VBD membrane plasticity does not support differentiation.")
+        return metric
 
     # =====================================================
     # Adjacency Building Methods
@@ -2629,7 +2717,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self.body_inv_mass_effective,
                 self.particle_adjacency,
                 model.tri_indices,
-                model.tri_poses,
+                self._particle_tri_poses,
                 model.tri_areas,
                 model.tri_materials,
                 model.edge_indices,
@@ -2758,6 +2846,16 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 )
         self._require_unreduced_contacts(contacts)
         self._validate_tendon_material_states(state_in, state_out)
+        if self._effective_tri_poses is not None:
+            plastic_in = self._membrane_metric(state_in)
+            plastic_out = self._membrane_metric(state_out)
+            wp.launch(
+                membrane_plasticity.prepare_reference,
+                dim=self.model.tri_count,
+                inputs=[self.model.tri_poses, self._membrane_thresholds, plastic_in],
+                outputs=[self._effective_tri_poses, self._membrane_plasticity_status],
+                device=self.device,
+            )
         self._apply_module_options()
         update_rigid = self._update_rigid_history
         self._update_rigid_history = True
@@ -2889,6 +2987,28 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if self.iterations == 0 and self.model.particle_count > 0:
             wp.copy(state_out.particle_q, state_in.particle_q)
         self._finalize_particles(state_out, dt)
+        if self._effective_tri_poses is not None:
+            if self.iterations == 0:
+                if plastic_in.ptr != plastic_out.ptr:
+                    wp.copy(plastic_out, plastic_in)
+            else:
+                wp.launch(
+                    membrane_plasticity.update_metric,
+                    dim=self.model.tri_count,
+                    inputs=[
+                        state_out.particle_q,
+                        self.model.tri_indices,
+                        self.model.tri_materials,
+                        self.model.tri_poses,
+                        self._effective_tri_poses,
+                        self._membrane_thresholds,
+                        self._membrane_bounds,
+                        self._membrane_owned,
+                        plastic_in,
+                    ],
+                    outputs=[plastic_out, self._membrane_plasticity_status],
+                    device=self.device,
+                )
         self._save_tendon_history(state_out)
 
     @override
@@ -2940,8 +3060,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         multipliers, which are cleared in selected worlds.
         ``particle_q_prev`` is rebaselined
         from the incoming state at the start of the next :meth:`step`, self-contact
-        and body-particle contacts rebuild per step, and tet/cloth elasticity is
-        stateless, so no particle history cold-start is required. Reset does not
+        and body-particle contacts rebuild per step. A ``PARTICLE_Q`` reset also
+        restores the membrane plastic metric to identity in the selected worlds.
+        Reset does not
         refresh the particle self-contact BVH; the next :meth:`step` refits it from
         the incoming positions. After a large reset displacement, call
         :meth:`rebuild_bvh` to restore acceleration-structure quality. Both reset
@@ -3041,6 +3162,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     outputs=[particle_q, particle_qd],
                     device=self.device,
                 )
+
+        if self._effective_tri_poses is not None and flags_value & int(StateFlags.PARTICLE_Q):
+            wp.launch(
+                membrane_plasticity.reset_metric,
+                dim=model.tri_count,
+                inputs=[model.tri_indices, model.particle_world, world_mask, model.world_count],
+                outputs=[self._membrane_metric(state)],
+                device=self.device,
+            )
 
         self._reset_tendon_state(state, world_mask)
 
@@ -4359,7 +4489,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.inertia,
                         self.model.particle_flags,
                         self.model.tri_indices,
-                        self.model.tri_poses,
+                        self._particle_tri_poses,
                         self.model.tri_materials,
                         self.model.tri_areas,
                         self.model.edge_indices,
@@ -4393,7 +4523,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self.inertia,
                         self.model.particle_flags,
                         self.model.tri_indices,
-                        self.model.tri_poses,
+                        self._particle_tri_poses,
                         self.model.tri_materials,
                         self.model.tri_areas,
                         self.model.edge_indices,
