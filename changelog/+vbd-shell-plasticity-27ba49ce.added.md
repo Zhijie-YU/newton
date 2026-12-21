@@ -1,0 +1,1 @@
+Add the `vbd_membrane_plasticity`, `vbd_bending_plasticity`, and `vbd_shell_plasticity` examples to compare elastic and plastic recovery under tension, folding, and indentation. The `mujoco_vbd_shell_plasticity` example uses joint-driven rigid punches to indent four independently resettable sheets.

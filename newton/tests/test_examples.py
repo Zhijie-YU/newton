@@ -1006,6 +1006,13 @@ add_example_test(
 )
 add_example_test(
     TestClothExamples,
+    name="vbd.example_vbd_shell_plasticity",
+    devices=cuda_test_devices,
+    test_options={"num-frames": 120},
+    use_viewer=True,
+)
+add_example_test(
+    TestClothExamples,
     name="vbd.example_cloth_stiff_material_hanging",
     devices=cuda_test_devices,
     test_options={"requires": ("pxr.Usd",), "num-frames": 360},
@@ -2093,6 +2100,23 @@ add_example_test(
     devices=cuda_test_devices,
     test_options={"requires": MUJOCO_MODULES, "num-frames": 2, "rigid-substeps": 1, "proxy-iterations": 1},
     use_viewer=True,
+)
+add_example_test(
+    TestMultiphysicsExamples,
+    name="multiphysics.example_mujoco_vbd_shell_plasticity",
+    devices=cuda_test_devices,
+    test_options={"requires": MUJOCO_MODULES, "num-frames": 150},
+    use_viewer=True,
+    # ShellPlasticity resets these two histories explicitly on the parent state.
+    allow_output_regexes=[
+        (
+            r"(?m)^Warning: SolverCoupled generic reset reconciliation skips STATE attributes "
+            r"whose frequencies do not define entry ownership: 'vbd:tri_membrane_plastic_metric' "
+            r"\(<AttributeFrequency\.TRIANGLE: \d+>\), 'vbd:edge_plastic_angle' "
+            r"\(<AttributeFrequency\.EDGE: \d+>\)\.\r?\n?",
+            "stderr",
+        )
+    ],
 )
 add_example_test(
     TestMultiphysicsExamples,

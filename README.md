@@ -561,6 +561,9 @@ python -m newton.examples --describe robot_omniwheel
       </a>
     </td>
     <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/vbd/example_vbd_shell_plasticity.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_vbd_shell_plasticity.jpg" alt="VBD Shell Plasticity">
+      </a>
     </td>
   </tr>
   <tr>
@@ -571,7 +574,30 @@ python -m newton.examples --describe robot_omniwheel
       <code>python -m newton.examples cloth_poker_cards</code>
     </td>
     <td align="center" width="33%">
+      <code>python -m newton.examples vbd_shell_plasticity</code>
     </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/vbd/example_vbd_membrane_plasticity.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_vbd_membrane_plasticity.jpg" alt="VBD Membrane Plasticity">
+      </a>
+    </td>
+    <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/vbd/example_vbd_bending_plasticity.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_vbd_bending_plasticity.jpg" alt="VBD Bending Plasticity">
+      </a>
+    </td>
+    <td align="center" width="33%"></td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <code>python -m newton.examples vbd_membrane_plasticity</code>
+    </td>
+    <td align="center" width="33%">
+      <code>python -m newton.examples vbd_bending_plasticity</code>
+    </td>
+    <td align="center" width="33%"></td>
   </tr>
   <tr>
     <td colspan="3"><h3>Inverse Kinematics Examples</h3></td>
@@ -975,7 +1001,11 @@ python -m newton.examples --describe robot_omniwheel
         <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_parcel_sorting_conveyor.jpg" alt="Parcel Sorting Conveyor">
       </a>
     </td>
-    <td width="33%"></td>
+    <td align="center" width="33%">
+      <a href="https://github.com/newton-physics/newton/blob/main/newton/examples/multiphysics/example_mujoco_vbd_shell_plasticity.py">
+        <img width="320" src="https://raw.githubusercontent.com/newton-physics/newton/main/docs/images/examples/example_mujoco_vbd_shell_plasticity.jpg" alt="MuJoCo VBD Shell Plasticity">
+      </a>
+    </td>
   </tr>
   <tr>
     <td align="center" width="33%">
@@ -984,7 +1014,9 @@ python -m newton.examples --describe robot_omniwheel
     <td align="center" width="33%">
       <code>python -m newton.examples parcel_sorting_conveyor</code>
     </td>
-    <td width="33%"></td>
+    <td align="center" width="33%">
+      <code>python -m newton.examples mujoco_vbd_shell_plasticity</code>
+    </td>
   </tr>
   <tr>
     <td colspan="3"><h3>Contacts Examples</h3></td>
